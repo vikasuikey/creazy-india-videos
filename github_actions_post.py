@@ -2,12 +2,14 @@
 """
 GitHub Actions entrypoint - Runs ONE daily post and exits.
 Designed for scheduled GitHub Actions workflow.
+Gets video list from GitHub repo (works on Linux runners).
 """
 import os
 import sys
 import asyncio
 import json
 import re
+import requests
 from pathlib import Path
 from datetime import datetime
 
@@ -18,17 +20,14 @@ from src.models.schemas import Config
 from src.api.graph import GraphClient
 
 # ============================================================
-# CONFIGURATION (matching daily_scheduler.py)
+# CONFIGURATION
 # ============================================================
 GITHUB_USERNAME = "vikasuikey"
 REPO_NAME = "creazy-india-videos"
-VIDEO_SOURCE_DIR = Path(r"D:\Claude\link\Taegan_Hyland\videos")
 STATE_FILE = Path("scheduler_state.json")  # Relative to repo root
 
 CAPTION_TEMPLATE = """{filename}
-
 Amazing content! 💪
-
 #CreazyIndia #Fitness #Reels #Viral #Workout"""
 
 
@@ -51,9 +50,29 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2))
 
 
+def get_video_list_from_github():
+    """Fetch list of video files from GitHub repo contents API"""
+    url = f"https://api.github.com/repos/{GITHUB_USERNAME}/{REPO_NAME}/contents"
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    token = os.getenv('GITHUB_TOKEN')
+    if token:
+        headers["Authorization"] = f"token {token}"
+    
+    resp = requests.get(url, headers=headers)
+    if resp.status_code != 200:
+        raise Exception(f"Failed to fetch repo contents: {resp.status_code} - {resp.text}")
+    
+    files = resp.json()
+    # Filter for .mp4 files
+    video_files = [f for f in files if f['name'].endswith('.mp4')]
+    # Sort by name for consistent ordering
+    video_files.sort(key=lambda x: x['name'])
+    return video_files
+
+
 def get_video_urls(video_files):
     """Generate jsDelivr URLs"""
-    return {v.name: f"https://cdn.jsdelivr.net/gh/{GITHUB_USERNAME}/{REPO_NAME}/{v.name}" for v in video_files}
+    return {v['name']: f"https://cdn.jsdelivr.net/gh/{GITHUB_USERNAME}/{REPO_NAME}/{v['name']}" for v in video_files}
 
 
 async def post_single_video(video_url, caption):
@@ -121,10 +140,10 @@ async def main():
     # Load state
     state = load_state()
 
-    # Get video files
-    video_files = list(VIDEO_SOURCE_DIR.glob("*.mp4"))
+    # Get video files from GitHub repo (works on any runner)
+    video_files = get_video_list_from_github()
     if not video_files:
-        print(f"❌ No .mp4 files found in {VIDEO_SOURCE_DIR}")
+        print(f"❌ No .mp4 files found in GitHub repo")
         return 1
 
     video_urls = get_video_urls(video_files)
@@ -137,11 +156,11 @@ async def main():
         state["posted"] = []
 
     video = video_files[next_idx]
-    video_url = video_urls[video.name]
-    clean_name = clean_filename(video.name)
+    video_url = video_urls[video['name']]
+    clean_name = clean_filename(video['name'])
     caption = CAPTION_TEMPLATE.format(filename=clean_name)
 
-    print(f"📹 Posting: {video.name} ({next_idx + 1}/{len(video_files)})")
+    print(f"📹 Posting: {video['name']} ({next_idx + 1}/{len(video_files)})")
     print(f"🔗 URL: {video_url}")
 
     # Post to both platforms
@@ -150,7 +169,7 @@ async def main():
     # Update state
     state["next_index"] = next_idx + 1
     state["posted"].append({
-        "video": video.name,
+        "video": video['name'],
         "date": datetime.now().isoformat(),
         "instagram": results["instagram"],
         "facebook": results["facebook"]

@@ -1,0 +1,29 @@
+# Core
+pydantic==2.11.3
+pydantic-settings==2.9.1
+python-dotenv==1.0.1
+
+# HTTP
+httpx==0.28.1
+tenacity==8.5.0
+
+# Scheduling
+apscheduler==3.11.0
+
+# CLI
+typer==0.15.1
+rich==13.9.4
+
+# Data/Export
+pandas==3.1.0
+openpyxl==3.1.5
+gspread==6.2.0
+google-auth==2.37.0
+
+# Utils
+python-dateutil==2.9.0.post0
+croniter==2.0.7
+
+# Media Processing (for thumbnails and video info)
+pillow==10.4.0
+opencv-python==4.10.0.84

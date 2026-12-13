@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 GitHub Actions entrypoint - Schedules ONE video for the NEXT scheduled slot.
-Uses Meta native scheduling (published=false + scheduled_publish_time).
+Hybrid approach:
+- Facebook: Native scheduling at exact cron times (7:15 AM & 7:15 PM IST)
+- Instagram: Post immediately at the scheduled time (since not whitelisted)
 """
 import os
 import sys
@@ -25,8 +27,8 @@ GITHUB_USERNAME = "vikasuikey"
 REPO_NAME = "creazy-india-videos"
 STATE_FILE = Path("scheduler_state.json")
 
-# Schedule times (IST)
-SCHEDULE_TIMES = ["07:15", "19:15"]  # 7:15 AM & 7:15 PM IST
+# Schedule times (IST) - MUST match cron schedule in workflow
+SCHEDULE_TIMES_IST = ["07:15", "19:15"]  # 7:15 AM & 7:15 PM IST
 
 CAPTION_TEMPLATE = """{filename}
 Amazing content! 💪
@@ -72,103 +74,149 @@ def get_video_urls(video_files):
     return {v['name']: f"https://cdn.jsdelivr.net/gh/{GITHUB_USERNAME}/{REPO_NAME}/{v['name']}" for v in video_files}
 
 
-def get_next_schedule_time_utc():
-    """Get the next scheduled time in UTC (for Meta API)"""
-    # Current time in IST
-    ist = timezone(timedelta(hours=5, minutes=30))
-    now_ist = datetime.now(ist)
+def get_schedule_unix_for_this_run():
+    """Determine which schedule slot this workflow run corresponds to.
     
-    # Find next schedule slot
-    next_slot = None
-    for time_str in SCHEDULE_TIMES:
+    The workflow is triggered by cron at 7:15 AM and 7:15 PM IST.
+    Since cron triggers AT the exact time, and this script runs within minutes,
+    we determine the slot from the current time.
+    
+    For manual triggers, we pick the NEXT future slot.
+    For cron triggers, the current time will be very close to the slot.
+    """
+    # Current time in UTC
+    now_utc = datetime.now(timezone.utc)
+    
+    # Convert to IST
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = now_utc.astimezone(ist)
+    
+    # Get today's date
+    today = now_ist.date()
+    
+    # Parse schedule times
+    schedule_slots = []
+    for time_str in SCHEDULE_TIMES_IST:
         hour, minute = map(int, time_str.split(':'))
-        slot_ist = now_ist.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if slot_ist > now_ist:
-            next_slot = slot_ist
+        slot_ist = datetime.combine(today, datetime.min.time().replace(hour=hour, minute=minute), tzinfo=ist)
+        schedule_slots.append(slot_ist)
+    
+    # Add tomorrow's first slot (for after last slot today)
+    tomorrow = today + timedelta(days=1)
+    hour, minute = map(int, SCHEDULE_TIMES_IST[0].split(':'))
+    schedule_slots.append(datetime.combine(tomorrow, datetime.min.time().replace(hour=hour, minute=minute), tzinfo=ist))
+    
+    # Find the NEXT slot that is >= now_ist (with 5 min buffer for cron startup)
+    # We want the slot that this run should schedule for
+    buffer = timedelta(minutes=5)
+    target_slot = None
+    
+    for slot in schedule_slots:
+        if slot >= now_ist - buffer:  # Next slot that hasn't passed (or just starting)
+            target_slot = slot
             break
     
-    # If no slot today, use first slot tomorrow
-    if next_slot is None:
-        hour, minute = map(int, SCHEDULE_TIMES[0].split(':'))
-        next_slot = (now_ist + timedelta(days=1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target_slot is None:
+        # Shouldn't happen, but fallback to tomorrow's first slot
+        hour, minute = map(int, SCHEDULE_TIMES_IST[0].split(':'))
+        target_slot = datetime.combine(tomorrow, datetime.min.time().replace(hour=hour, minute=minute), tzinfo=ist)
     
-    # Convert to UTC for Meta API
-    next_slot_utc = next_slot.astimezone(timezone.utc)
-    return int(next_slot_utc.timestamp())
+    # Convert to UTC unix timestamp for Meta API
+    target_utc = target_slot.astimezone(timezone.utc)
+    return int(target_utc.timestamp()), target_slot
 
 
-async def schedule_instagram_reel(client, config, video_url, caption, schedule_unix):
-    """Schedule Instagram Reel for future time"""
+async def post_instagram_reel_now(client, config, video_url, caption):
+    """Post Instagram Reel immediately"""
     try:
-        # Create container with published=false and scheduled_publish_time
         endpoint = f"{config.ig_user_id}/media"
         params = {
             "media_type": "REELS",
             "video_url": video_url,
             "caption": caption,
-            "published": "false",
-            "scheduled_publish_time": str(schedule_unix)
         }
         data = await client._request("POST", endpoint, params=params)
         container_id = data.get('id')
-        print(f"✅ Instagram Reel scheduled: {container_id} for {datetime.fromtimestamp(schedule_unix).strftime('%Y-%m-%d %H:%M:%S UTC')}")
-        return container_id
+        print(f"   Instagram container: {container_id}")
+
+        for i in range(30):
+            await asyncio.sleep(5)
+            status_data = await client._request("GET", container_id, params={"fields": "status_code"})
+            status = status_data.get('status_code')
+            print(f"   Instagram status: {status}")
+            if status == "FINISHED":
+                break
+            elif status in ["ERROR", "EXPIRED"]:
+                raise Exception(f"Container failed: {status}")
+
+        endpoint = f"{config.ig_user_id}/media_publish"
+        data = await client._request("POST", endpoint, json_data={"creation_id": container_id})
+        ig_id = data.get('id')
+        print(f"✅ Instagram Reel posted NOW: {ig_id}")
+        return ig_id
     except Exception as e:
-        print(f"❌ Instagram scheduling failed: {e}")
+        print(f"❌ Instagram failed: {e}")
         return None
 
 
 async def schedule_facebook_reel(client, config, video_url, caption, schedule_unix):
-    """Schedule Facebook Reel for future time"""
+    """Schedule Facebook Reel for specific future time"""
     try:
-        # For Facebook, we use video_reels endpoint with published=false
         endpoint = f"{config.page_id}/video_reels"
         params = {
             "upload_phase": "start",
             "video_url": video_url,
-            "published": "false",
-            "scheduled_publish_time": str(schedule_unix)
         }
         data = await client._request("POST", endpoint, params=params)
         video_id = data.get('video_id')
         
-        if video_id:
-            # Finish upload with scheduled time
-            params = {
-                "upload_phase": "finish",
-                "video_id": video_id,
-                "description": caption,
-                "published": "false",
-                "scheduled_publish_time": str(schedule_unix)
-            }
-            data = await client._request("POST", endpoint, params=params)
-            fb_id = data.get('video_id') or data.get('id')
-            print(f"✅ Facebook Reel scheduled: {fb_id} for {datetime.fromtimestamp(schedule_unix).strftime('%Y-%m-%d %H:%M:%S UTC')}")
-            return fb_id
-    except Exception as e:
-        print(f"❌ Facebook Reel scheduling failed: {e}")
-    
-    # Fallback: Schedule regular Facebook Video
-    try:
-        endpoint = f"{config.page_id}/videos"
+        if not video_id:
+            raise Exception("No video_id returned")
+        
         params = {
-            "file_url": video_url,
+            "upload_phase": "finish",
+            "video_id": video_id,
             "description": caption,
             "published": "false",
             "scheduled_publish_time": str(schedule_unix)
         }
         data = await client._request("POST", endpoint, params=params)
-        fb_id = data.get('id')
-        print(f"✅ Facebook Video scheduled (fallback): {fb_id} for {datetime.fromtimestamp(schedule_unix).strftime('%Y-%m-%d %H:%M:%S UTC')}")
-        return fb_id
-    except Exception as e2:
-        print(f"❌ Facebook Video scheduling also failed: {e2}")
-        return None
+        fb_id = data.get('video_id') or data.get('id')
+        
+        if fb_id:
+            schedule_dt = datetime.fromtimestamp(schedule_unix, tz=timezone.utc)
+            ist = timezone(timedelta(hours=5, minutes=30))
+            print(f"✅ Facebook Reel SCHEDULED: {fb_id} for {datetime.fromtimestamp(schedule_unix).strftime('%Y-%m-%d %H:%M:%S UTC')} ({schedule_dt.astimezone(ist).strftime('%Y-%m-%d %H:%M:%S IST')})")
+            return fb_id
+        else:
+            raise Exception("No fb_id returned")
+            
+    except Exception as e:
+        print(f"❌ Facebook Reel scheduling failed: {e}")
+        
+        # Fallback: Schedule regular Facebook Video
+        try:
+            endpoint = f"{config.page_id}/videos"
+            params = {
+                "file_url": video_url,
+                "description": caption,
+                "published": "false",
+                "scheduled_publish_time": str(schedule_unix)
+            }
+            data = await client._request("POST", endpoint, params=params)
+            fb_id = data.get('id')
+            schedule_dt = datetime.fromtimestamp(schedule_unix, tz=timezone.utc)
+            ist = timezone(timedelta(hours=5, minutes=30))
+            print(f"✅ Facebook Video scheduled (fallback): {fb_id} for {datetime.fromtimestamp(schedule_unix).strftime('%Y-%m-%d %H:%M:%S UTC')} ({schedule_dt.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%Y-%m-%d %H:%M:%S IST')})")
+            return fb_id
+        except Exception as e2:
+            print(f"❌ Facebook Video scheduling also failed: {e2}")
+            return None
 
 
 async def main():
     print("=" * 60)
-    print(f"📅 SCHEDULE POST - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"📅 HYBRID SCHEDULE/POST - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 60)
 
     # Load state
@@ -194,20 +242,25 @@ async def main():
     clean_name = clean_filename(video['name'])
     caption = CAPTION_TEMPLATE.format(filename=clean_name)
 
-    # Get next schedule time (UTC unix timestamp)
-    schedule_unix = get_next_schedule_time_utc()
-    schedule_dt = datetime.fromtimestamp(schedule_unix, tz=timezone.utc)
-    print(f"📹 Scheduling: {video['name']} ({next_idx + 1}/{len(video_files)})")
+    # Get the correct schedule time for THIS workflow run
+    schedule_unix, schedule_ist = get_schedule_unix_for_this_run()
+    
+    print(f"📹 Processing: {video['name']} ({next_idx + 1}/{len(video_files)})")
     print(f"🔗 URL: {video_url}")
-    print(f"⏰ Scheduled for: {schedule_dt.strftime('%Y-%m-%d %H:%M:%S UTC')} ({schedule_dt.astimezone(timezone(timedelta(hours=5, minutes=30))).strftime('%Y-%m-%d %H:%M:%S IST')})")
+    print(f"⏰ Scheduled for: {schedule_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
+    print(f"   (UTC timestamp: {schedule_unix})")
 
     # Initialize client
     config = Config()
     client = GraphClient(config)
 
-    # Schedule on both platforms
-    ig_id = await schedule_instagram_reel(client, config, video_url, caption, schedule_unix)
+    # 1. Facebook: SCHEDULE for exact cron time
+    print(f"\n1. Facebook: Scheduling for {schedule_ist.strftime('%Y-%m-%d %H:%M:%S IST')}...")
     fb_id = await schedule_facebook_reel(client, config, video_url, caption, schedule_unix)
+
+    # 2. Instagram: POST NOW (at scheduled time)
+    print(f"\n2. Instagram: Posting NOW at {schedule_ist.strftime('%Y-%m-%d %H:%M:%S IST')}...")
+    ig_id = await post_instagram_reel_now(client, config, video_url, caption)
 
     await client.close()
 
@@ -217,11 +270,12 @@ async def main():
         "video": video['name'],
         "scheduled_for": datetime.fromtimestamp(schedule_unix, tz=timezone.utc).isoformat(),
         "instagram": ig_id,
-        "facebook": fb_id
+        "facebook": fb_id,
+        "facebook_scheduled": fb_id is not None
     })
     save_state(state)
 
-    print(f"✅ State updated. Next video index: {state['next_index']}")
+    print(f"\n✅ State updated. Next video index: {state['next_index']}")
     return 0
 
 

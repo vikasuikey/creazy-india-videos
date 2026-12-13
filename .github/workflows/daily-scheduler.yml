@@ -26,7 +26,7 @@ jobs:
       USER_ACCESS_TOKEN: ${{ secrets.USER_ACCESS_TOKEN }}
       
       # GitHub PAT for API access (more permissions than default GITHUB_TOKEN)
-      GITHUB_PAT: ${{ secrets.GITHUB_PAT }}
+      GH_PAT: ${{ secrets.GH_PAT }}
       
       # Timezone
       TIMEZONE: Asia/Kolkata
@@ -52,7 +52,7 @@ jobs:
         run: python github_actions_post.py
         working-directory: ./Creazy India
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
 
       - name: Commit state changes
         run: |
